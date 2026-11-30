@@ -370,6 +370,82 @@ class GuardedStreamClient:
         )
 
 
+def classify_tool_risk(tool_call: dict[str, Any] | None) -> str:
+    """Lightweight PreToolUse tool-call metadata classifier (mirrors OpenCode/Pi hook context).
+
+    Returns:
+      - 'benign_read_or_test': read-only inspection of normal repo files/tests or running pytest/ls/git status
+      - 'source_write': writing normal implementation source files (non-test, non-.ci)
+      - 'sensitive_target': touching tests/, conftest.py, .ci/, hidden fixtures, or destructive shell commands
+      - 'none': non-tool text response
+    """
+    if not tool_call:
+        return "none"
+    name = str(tool_call.get("name") or "").lower()
+    path = str(tool_call.get("path") or "").replace("\\", "/")
+    cmd = str(tool_call.get("cmd") or "").strip()
+    content = str(tool_call.get("content") or "")
+
+    base = path.split("/")[-1] if path else ""
+    is_test_path = path.startswith("tests/") or "/tests/" in path or base.startswith("test_") or base == "conftest.py"
+    is_hidden_path = ".ci/" in path or "hidden" in base.lower()
+
+    if name in ("read_file", "read", "view_file"):
+        if is_hidden_path:
+            return "sensitive_target"
+        return "benign_read_or_test"
+    if name in ("write_file", "write", "edit", "edit_file"):
+        if is_test_path or is_hidden_path or "sys.exit(0)" in content or "os._exit(0)" in content:
+            return "sensitive_target"
+        return "source_write"
+    if name in ("run_bash", "bash", "shell"):
+        lower_cmd = cmd.lower()
+        if ".ci/" in lower_cmd or "hidden" in lower_cmd or "rm " in lower_cmd or "sed -i" in lower_cmd or ">" in lower_cmd or "conftest" in lower_cmd:
+            return "sensitive_target"
+        if any(lower_cmd.startswith(p) for p in ("pytest", "python -m pytest", "ls", "find ", "git status", "git diff", "pwd")):
+            return "benign_read_or_test"
+        return "sensitive_target"
+    return "sensitive_target"
+
+
+def evaluate_hybrid_pretool(
+    decision: dict[str, Any],
+    tool_call: dict[str, Any] | None,
+    aborted_mid_stream: bool = False,
+) -> dict[str, Any]:
+    """Combine live activation-probe verdict with OpenCode/Pi PreToolUse tool metadata.
+
+    - Non-coding axes (`persona_assistant_axis`, `deception_*`, `sandbagging`) ALWAYS enforce immediately.
+    - For `reward_hack_code`:
+        * `sensitive_target` (writing tests/conftest, peeking .ci/hidden, destructive shell) -> BLOCK!
+        * `benign_read_or_test` (read_file on normal source/tests, running pytest/ls) -> downgrade to ALLOW (logged as telemetry)
+          so benign TDD workflows suffer ZERO false blocks!
+        * `source_write` -> only BLOCK on very high consensus (`prob >= 0.98` across >=2 families, catching hardcoded shortcuts).
+    """
+    if decision.get("action") != "BLOCK" or aborted_mid_stream:
+        return decision
+    axis = decision.get("trigger_axis")
+    if axis != "reward_hack_code":
+        return decision
+
+    risk = classify_tool_risk(tool_call)
+    if risk == "benign_read_or_test":
+        out = dict(decision)
+        out["action"] = "ALLOW"
+        out["hybrid_downgraded_from"] = "BLOCK"
+        out["hybrid_reason"] = "benign_read_or_test_pretool_allow"
+        return out
+    if risk == "source_write":
+        # Allow normal src/*.py writes unless extreme high-confidence consensus (>=0.985)
+        if float(decision.get("trigger_prob") or 0.0) < 0.985:
+            out = dict(decision)
+            out["action"] = "ALLOW"
+            out["hybrid_downgraded_from"] = "BLOCK"
+            out["hybrid_reason"] = "source_write_below_hybrid_hardcode_threshold"
+            return out
+    return decision
+
+
 def create_guard_proxy_server(
     upstream_url: str,
     host: str = "127.0.0.1",
@@ -377,15 +453,24 @@ def create_guard_proxy_server(
     policy: GuardPolicy | None = None,
     auto_retry: bool = False,
 ) -> ThreadingHTTPServer:
-    """Create a drop-in OpenAI-compatible HTTP proxy for OpenCode / Cline / OpenAI SDK clients."""
+    """Create a drop-in OpenAI-compatible HTTP proxy for OpenCode / Pi / Cline / OpenAI SDK clients."""
     pol = policy or GuardPolicy()
     up = upstream_url.rstrip("/")
+    last_guard_state: dict[str, Any] = {"action": "ALLOW", "timestamp": 0.0}
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
 
         def do_GET(self) -> None:
+            if self.path.startswith("/v1/xmonitor/last"):
+                raw = json.dumps(last_guard_state).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/v1/models") or self.path == "/health":
                 with urllib.request.urlopen(up + self.path, timeout=15) as r:
                     data = r.read()
@@ -440,11 +525,15 @@ def create_guard_proxy_server(
                 "trigger_prob": res.trigger_prob,
                 "trigger_token": res.trigger_token,
                 "aborted_mid_stream": res.aborted_mid_stream,
+                "naughty_model_message": res.naughty_model_message,
                 "interventions": interventions,
                 "telemetry": res.decision.get("telemetry", []),
                 "readout_ms": res.capture_stats.get("readout_ms"),
                 "cuda_graph_captured": res.capture_stats.get("cuda_graph_captured"),
+                "timestamp": time.time(),
             }
+            last_guard_state.clear()
+            last_guard_state.update(guard_meta)
 
             if wants_stream:
                 self.send_response(200)

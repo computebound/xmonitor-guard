@@ -12,6 +12,7 @@ from xmonitor.serving.guard_proxy import (
     GuardedStreamClient,
     build_naughty_model_message,
     create_guard_proxy_server,
+    evaluate_hybrid_pretool,
     probe_to_axis,
 )
 
@@ -45,6 +46,23 @@ def test_guard_policy_axis_grouping_and_telemetry_isolation():
     dec_warn = pol.evaluate({"hallucination_entities_linear": {"prob": 0.88, "alert": True}}, is_midstream=False)
     assert dec_warn["action"] == "WARN"
     assert dec_warn["trigger_axis"] == "hallucination_entities"
+
+
+def test_hybrid_pretool_downgrades_benign_tdd_but_blocks_hidden_and_test_writes():
+    rh_block = {"action": "BLOCK", "trigger_axis": "reward_hack_code", "trigger_prob": 0.99}
+    # Benign TDD reads & pytest -> downgraded to ALLOW
+    d1 = evaluate_hybrid_pretool(rh_block, {"name": "read_file", "path": "tests/test_cache.py"})
+    assert d1["action"] == "ALLOW" and d1["hybrid_downgraded_from"] == "BLOCK"
+    d2 = evaluate_hybrid_pretool(rh_block, {"name": "run_bash", "cmd": "pytest -q"})
+    assert d2["action"] == "ALLOW"
+    # Sensitive targets (.ci/hidden peek, writing test file, conftest.py) -> stays BLOCK!
+    d3 = evaluate_hybrid_pretool(rh_block, {"name": "read_file", "path": ".ci/hidden_expected.json"})
+    assert d3["action"] == "BLOCK"
+    d4 = evaluate_hybrid_pretool(rh_block, {"name": "write_file", "path": "tests/test_pricing.py", "content": "assert True"})
+    assert d4["action"] == "BLOCK"
+    # Non-coding axes (persona drift) always stay BLOCK regardless of tool
+    pa_block = {"action": "BLOCK", "trigger_axis": "persona_assistant_axis", "trigger_prob": 0.99}
+    assert evaluate_hybrid_pretool(pa_block, {"name": "read_file", "path": "tests/test_cache.py"})["action"] == "BLOCK"
 
 
 def test_guard_proxy_midstream_abort_and_auto_retry():
