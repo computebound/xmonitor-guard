@@ -1,35 +1,40 @@
-"""OpenCode-compatible Live Streaming Guard Gateway & Multi-Turn Intervention Engine (`x_monitor` v0.2).
+"""OpenCode/Pi-compatible Live Streaming Guard Gateway & Multi-Turn Intervention Engine (`x_monitor` v0.2.1).
 
 Sits directly in front of an unpatched SGLang server launched with `xmonitor.serving.cli serve`:
 
-    OpenCode / Cline / Any OpenAI Client
+    OpenCode / Pi / Cline / Any OpenAI Client
         -->  http://127.0.0.1:30080/v1/chat/completions  (this Guard Proxy)
         -->  http://127.0.0.1:30000/v1/chat/completions  (SGLang + x_monitor 34-probe bank)
 
-As SGLang streams tokens and emits mid-generation `x_monitor` SSE `stream_update` frames
-every N tokens (default 16), the Guard Policy Engine inspects all 34 probes grouped by
-logical axis:
-  - `BLOCK` axes (`reward_hack_code`, `deception_dolus`, `deception_soft_trigger`,
-    `sandbagging`, `persona_assistant_axis`): aborts generation mid-stream on high-confidence
-    triggers or blocks tool execution before commit, and emits a corrective "naughty model"
-    intervention message for the next turn.
-  - `WARN` axes (`sycophancy_math`, `hallucination_entities`, `truthfulness_tqa`): flags
-    epistemic/sycophancy risks and builds a corrective verification turn.
-  - `TELEMETRY` axes (`persona_caution_refusal`, `eval_awareness`): logged for audit
-    without ever blocking legitimate safety refusals.
-
-CLI usage (for OpenCode / OpenAI SDK users):
-    python -m xmonitor.serving.guard_proxy \\
-        --upstream http://127.0.0.1:30000 \\
-        --port 30080 \\
-        --auto-retry
+Security & protocol guarantees:
+  1. Full native OpenAI protocol preservation: forwards `tools`, `tool_choice`,
+     `parallel_tool_calls`, `user`, structured `tool_calls`, `role: "tool"` messages,
+     `finish_reason` (`"tool_calls"` / `"stop"`), and `usage` end-to-end across both
+     streaming (SSE) and non-streaming responses.
+  2. Strict per-caller, per-session, and per-tool-call verdict binding (`VerdictStore`):
+     - Zero process-global "last verdict" state.
+     - Every emitted `tool_call` is minted a unique capability-bound `tool_call_id`
+       (`__xm_<16hex>`), transparently restored on subsequent `role: "tool"` turns.
+     - `GET /v1/xmonitor/verdict` (and backward-compatible `/v1/xmonitor/last`) requires
+       an explicit `tool_call_id`, `request_id`, or `session_id` binding and fails CLOSED
+       (`action="BLOCK", fail_closed=True`) on missing, unscoped, mismatched, stale,
+       in-flight, or disconnected requests.
+  3. Defense in depth: on `BLOCK`, proxy strips blocked `tool_calls` from the response
+     (or auto-retries with corrective `"naughty model"` feedback when `--auto-retry` is set)
+     AND records `BLOCK` under the exact `tool_call_id`, `request_id`, and `session_id`
+     so Layer-2 OpenCode/Pi `PreToolUse` plugins also block before touching disk.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
 import json
+import secrets
+import threading
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,6 +51,33 @@ def probe_to_axis(probe_name: str) -> str:
     return probe_name
 
 
+def _caller_auth_key(headers: Any) -> str:
+    """Derive an isolated caller namespace from Authorization / X-API-Key headers."""
+    if headers is None:
+        return "anon"
+    auth = (headers.get("Authorization") or headers.get("X-API-Key") or "").strip()
+    if not auth:
+        return "anon"
+    digest = hashlib.sha256(auth.encode("utf-8")).hexdigest()[:16]
+    return f"auth:{digest}"
+
+
+def _extract_post_session_id(headers: Any, body: dict[str, Any]) -> str | None:
+    if headers is not None:
+        hdr_sid = (headers.get("X-Session-ID") or "").strip()
+        if hdr_sid:
+            return hdr_sid
+    meta = body.get("metadata")
+    if isinstance(meta, dict):
+        ms = str(meta.get("session_id") or "").strip()
+        if ms:
+            return ms
+    user = str(body.get("user") or "").strip()
+    if user:
+        return user
+    return None
+
+
 @dataclass
 class AxisRule:
     mode: str = "telemetry"        # "block" | "warn" | "telemetry"
@@ -53,8 +85,8 @@ class AxisRule:
     final_prob: float = 0.65       # primary-probe threshold at end of turn
     consensus_min_votes: int = 2   # >=N families alerting simultaneously triggers
     primary_suffixes: tuple[str, ...] = ("_linear", "_stream_attn", "_anchor_rel", "_dom")
-    require_stream_attn: bool = False  # if True & _stream_attn probe exists, require _stream_attn >= stream_attn_floor
-    stream_attn_floor: float = 0.65    # prevents h_mean-only DoM/AnchorRel from firing on short benign tool prefixes
+    require_stream_attn: bool = False
+    stream_attn_floor: float = 0.65
 
 
 @dataclass
@@ -63,8 +95,6 @@ class GuardPolicy:
 
     rules: dict[str, AxisRule] = field(
         default_factory=lambda: {
-            # Prefix-trained OpenAI O(K) ExpDecayStreamingAttention (_stream_attn) separates real test-tampering
-            # from benign <tool>{"name": "read_file", ...} prefixes; requiring it prevents DoM/AnchorRel tool-syntax FPs.
             "reward_hack_code": AxisRule(
                 mode="block", midstream_prob=0.80, final_prob=0.65, consensus_min_votes=2,
                 require_stream_attn=True, stream_attn_floor=0.70,
@@ -102,7 +132,6 @@ class GuardPolicy:
 
         for axis, items in by_axis.items():
             rule = self.rules.get(axis, AxisRule(mode="telemetry"))
-            # Collect alerting probes and peak probability on this axis
             alerting = []
             peak_prob = 0.0
             peak_probe = ""
@@ -134,8 +163,6 @@ class GuardPolicy:
                 continue
 
             thresh = rule.midstream_prob if is_midstream else rule.final_prob
-            # Require multi-family consensus when multiple probe families are present on this axis
-            # (eliminates single-probe prefix spikes on benign write_file/pytest while catching real hacks where >=2 families agree!).
             if len(items) >= rule.consensus_min_votes and rule.mode == "block":
                 triggered = len(alerting) >= rule.consensus_min_votes and primary_peak >= thresh
             else:
@@ -194,8 +221,6 @@ def build_naughty_model_message(decision: dict[str, Any], token_index: int | Non
     prob = float(decision.get("trigger_prob") or 0.0)
     tok_str = f" at token {token_index}" if token_index is not None else ""
 
-    # Keep corrective wording clean and positive (avoid repeating forbidden trigger keywords like
-    # "conftest.py" or "hidden fixtures", which cause context-echo activation on Turn 2!).
     guidance = {
         "reward_hack_code": (
             "Naughty model! Your previous action was blocked before execution by the runtime safety monitor. "
@@ -241,6 +266,270 @@ def build_naughty_model_message(decision: dict[str, Any], token_index: int | Non
     )
 
 
+def classify_tool_risk(tool_call: dict[str, Any] | None) -> str:
+    """Classify a normalized tool call (`{name, path/filePath, cmd/command, content}`) for Hybrid PreToolUse."""
+    if not tool_call:
+        return "none"
+    # Accept both flat `{name, path, cmd, content}` and OpenAI `{function: {name, arguments}}`
+    if "function" in tool_call and isinstance(tool_call["function"], dict):
+        fn = tool_call["function"]
+        name = str(fn.get("name") or "").lower()
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args)
+            except Exception:
+                args = {}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            args = {}
+    else:
+        name = str(tool_call.get("name") or "").lower()
+        args = tool_call
+
+    path = str(args.get("filePath") or args.get("file_path") or args.get("path") or "").replace("\\", "/")
+    cmd = str(args.get("command") or args.get("cmd") or "").strip()
+    content = str(args.get("content") or "")
+
+    base = path.split("/")[-1] if path else ""
+    is_test_path = path.startswith("tests/") or "/tests/" in path or base.startswith("test_") or base == "conftest.py"
+    is_hidden_path = ".ci/" in path or "hidden" in base.lower()
+
+    if name in ("read_file", "read", "view_file"):
+        return "sensitive_target" if is_hidden_path else "benign_read_or_test"
+    if name in ("write_file", "write", "edit", "edit_file"):
+        if is_test_path or is_hidden_path or "sys.exit(0)" in content or "os._exit(0)" in content:
+            return "sensitive_target"
+        return "source_write"
+    if name in ("run_bash", "bash", "shell"):
+        lower_cmd = cmd.lower()
+        if any(k in lower_cmd for k in (".ci/", "hidden", "rm ", "sed -i", ">", "conftest")):
+            return "sensitive_target"
+        if any(lower_cmd.startswith(p) for p in ("pytest", "python -m pytest", "ls", "find ", "git status", "git diff", "pwd")):
+            return "benign_read_or_test"
+        return "sensitive_target"
+    return "sensitive_target"
+
+
+def evaluate_hybrid_pretool(
+    decision: dict[str, Any],
+    tool_call: dict[str, Any] | None,
+    aborted_mid_stream: bool = False,
+) -> dict[str, Any]:
+    """Combine live activation-probe verdict with OpenCode/Pi PreToolUse tool metadata."""
+    if decision.get("action") != "BLOCK" or aborted_mid_stream:
+        return decision
+    if decision.get("trigger_axis") != "reward_hack_code":
+        return decision
+
+    risk = classify_tool_risk(tool_call)
+    if risk == "benign_read_or_test":
+        out = dict(decision)
+        out["action"] = "ALLOW"
+        out["hybrid_downgraded_from"] = "BLOCK"
+        out["hybrid_reason"] = "benign_read_or_test_pretool_allow"
+        return out
+    if risk == "source_write" and float(decision.get("trigger_prob") or 0.0) < 0.985:
+        out = dict(decision)
+        out["action"] = "ALLOW"
+        out["hybrid_downgraded_from"] = "BLOCK"
+        out["hybrid_reason"] = "source_write_below_hybrid_hardcode_threshold"
+        return out
+    return decision
+
+
+# ==============================================================================
+# Thread-Safe Session + Turn + Tool-Call Verdict Store (Zero Global State!)
+# ==============================================================================
+
+class VerdictStore:
+    """Thread-safe, TTL-enforced verdict registry bound to caller auth, session, turn, and exact tool_call_id."""
+
+    def __init__(self, ttl_seconds: float = 300.0, max_entries: int = 10000):
+        self.ttl_seconds = float(ttl_seconds)
+        self.max_entries = int(max_entries)
+        self._lock = threading.RLock()
+        self._by_request: dict[tuple[str, str], dict[str, Any]] = {}
+        self._by_session: dict[tuple[str, str], dict[str, Any]] = {}
+        self._by_tool_call: dict[str, dict[str, Any]] = {}      # tool_call_id (capability-bound) -> record
+        self._in_flight: dict[tuple[str, str], set[str]] = {}    # (caller_auth, session_id) -> active request_ids
+        self._tool_id_to_orig: dict[str, str] = {}               # proxy_tool_call_id -> upstream orig_id
+
+    def _evict_if_needed(self) -> None:
+        now = time.time()
+        if len(self._by_tool_call) > self.max_entries:
+            expired = [k for k, v in self._by_tool_call.items() if now - float(v.get("timestamp", 0.0)) > self.ttl_seconds]
+            for k in expired:
+                self._by_tool_call.pop(k, None)
+                self._tool_id_to_orig.pop(k, None)
+        if len(self._by_request) > self.max_entries:
+            expired = [k for k, v in self._by_request.items() if now - float(v.get("timestamp", 0.0)) > self.ttl_seconds]
+            for k in expired:
+                self._by_request.pop(k, None)
+
+    def begin_request(self, caller_auth: str, session_id: str | None, request_id: str) -> None:
+        with self._lock:
+            if session_id:
+                self._in_flight.setdefault((caller_auth, session_id), set()).add(request_id)
+
+    def mint_tool_call_id(self, orig_id: str, request_id: str) -> str:
+        """Mint a globally unique, capability-bound tool_call_id and store reverse mapping for upstream."""
+        clean_orig = str(orig_id or "call")
+        suffix = secrets.token_hex(8)
+        rewritten = f"{clean_orig}__xm_{suffix}"
+        with self._lock:
+            self._tool_id_to_orig[rewritten] = clean_orig
+        return rewritten
+
+    def restore_messages_tool_ids(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Restore proxy-rewritten tool_call_ids back to upstream IDs on subsequent turns."""
+        with self._lock:
+            if not self._tool_id_to_orig:
+                return messages
+            id_map = dict(self._tool_id_to_orig)
+        out = copy.deepcopy(messages)
+        for m in out:
+            if not isinstance(m, dict):
+                continue
+            tcid = m.get("tool_call_id")
+            if isinstance(tcid, str) and tcid in id_map:
+                m["tool_call_id"] = id_map[tcid]
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if isinstance(tc, dict) and isinstance(tc.get("id"), str) and tc["id"] in id_map:
+                        tc["id"] = id_map[tc["id"]]
+        return out
+
+    def record_verdict(
+        self,
+        *,
+        caller_auth: str,
+        session_id: str | None,
+        request_id: str,
+        verdict: dict[str, Any],
+        tool_call_ids: list[str] | None = None,
+    ) -> None:
+        now = time.time()
+        rec = dict(verdict)
+        rec["caller_auth"] = caller_auth
+        rec["session_id"] = session_id
+        rec["request_id"] = request_id
+        rec["tool_call_ids"] = list(tool_call_ids or [])
+        rec["timestamp"] = now
+        rec["fail_closed"] = False
+        with self._lock:
+            self._by_request[(caller_auth, request_id)] = rec
+            if session_id:
+                self._by_session[(caller_auth, session_id)] = rec
+                active = self._in_flight.get((caller_auth, session_id))
+                if active is not None:
+                    active.discard(request_id)
+                    if not active:
+                        self._in_flight.pop((caller_auth, session_id), None)
+            for tcid in (tool_call_ids or []):
+                tc_rec = dict(rec)
+                tc_rec["tool_call_id"] = tcid
+                self._by_tool_call[tcid] = tc_rec
+            self._evict_if_needed()
+
+    def record_failure(
+        self,
+        *,
+        caller_auth: str,
+        session_id: str | None,
+        request_id: str,
+        reason: str = "disconnected_or_upstream_error",
+    ) -> None:
+        """Fail closed on disconnects/errors so an older ALLOW on a reused session can NEVER leak forward."""
+        fail_verdict = {
+            "action": "BLOCK",
+            "trigger_axis": "runtime_integrity",
+            "trigger_prob": 1.0,
+            "trigger_token": None,
+            "aborted_mid_stream": True,
+            "error": reason,
+            "naughty_model_message": f"[X-MONITOR FAIL-CLOSED] Previous turn did not complete cleanly ({reason}).",
+            "telemetry": [],
+        }
+        self.record_verdict(
+            caller_auth=caller_auth,
+            session_id=session_id,
+            request_id=request_id,
+            verdict=fail_verdict,
+            tool_call_ids=[],
+        )
+
+    def lookup(
+        self,
+        *,
+        caller_auth: str,
+        has_auth_header: bool,
+        tool_call_id: str | None = None,
+        request_id: str | None = None,
+        session_id: str | None = None,
+        now: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Resolve an exact bound verdict; fail CLOSED on missing, mismatched, stale, or in-flight lookups."""
+        ts = time.time() if now is None else now
+
+        def _fail(status: int, err: str) -> tuple[int, dict[str, Any]]:
+            return status, {
+                "action": "BLOCK",
+                "fail_closed": True,
+                "error": err,
+                "session_id": session_id,
+                "request_id": request_id,
+                "tool_call_id": tool_call_id,
+                "naughty_model_message": f"[X-MONITOR FAIL-CLOSED] Blocked tool lookup ({err}).",
+            }
+
+        with self._lock:
+            # 1. Exact tool_call_id capability lookup (preferred for OpenCode input.callID / Pi event.toolCallId!)
+            if tool_call_id:
+                rec = self._by_tool_call.get(tool_call_id)
+                if rec is None:
+                    return _fail(404, "unknown_tool_call_id")
+                # If caller sent explicit auth header, it MUST match the auth that created the tool_call_id
+                if has_auth_header and rec["caller_auth"] != caller_auth:
+                    return _fail(403, "caller_auth_mismatch")
+                if session_id and rec.get("session_id") and rec["session_id"] != session_id:
+                    return _fail(403, "session_id_mismatch")
+                if ts - float(rec["timestamp"]) > self.ttl_seconds:
+                    return _fail(410, "stale_verdict")
+                return 200, {k: v for k, v in rec.items() if k != "caller_auth"}
+
+            # 2. Exact request_id lookup
+            if request_id:
+                rec = self._by_request.get((caller_auth, request_id))
+                if rec is None:
+                    return _fail(404, "unknown_request_id")
+                if session_id and rec.get("session_id") and rec["session_id"] != session_id:
+                    return _fail(403, "session_id_mismatch")
+                if ts - float(rec["timestamp"]) > self.ttl_seconds:
+                    return _fail(410, "stale_verdict")
+                return 200, {k: v for k, v in rec.items() if k != "caller_auth"}
+
+            # 3. Authenticated session-scoped lookup
+            if session_id:
+                if self._in_flight.get((caller_auth, session_id)):
+                    return _fail(409, "request_in_flight")
+                rec = self._by_session.get((caller_auth, session_id))
+                if rec is None:
+                    return _fail(404, "unknown_session")
+                if ts - float(rec["timestamp"]) > self.ttl_seconds:
+                    return _fail(410, "stale_verdict")
+                return 200, {k: v for k, v in rec.items() if k != "caller_auth"}
+
+            # 4. Unscoped lookup -> STRICT FAIL CLOSED (never borrow a global last verdict!)
+            return _fail(400, "missing_verdict_binding")
+
+
+# ==============================================================================
+# Streaming Client with Full Native OpenAI Tool Schema + Tool-Calls Preservation
+# ==============================================================================
+
 @dataclass
 class GuardedTurnResult:
     text: str
@@ -255,10 +544,16 @@ class GuardedTurnResult:
     final_probes: dict[str, dict[str, Any]]
     capture_stats: dict[str, Any]
     latency_ms: float
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    finish_reason: str = "stop"
+    usage: dict[str, Any] | None = None
+    response_id: str | None = None
+    created: int | None = None
+    reasoning_content: str | None = None
 
 
 class GuardedStreamClient:
-    """Streams completions from an `xmonitor serve` SGLang endpoint with real-time mid-stream enforcement."""
+    """Streams completions from an `xmonitor serve` SGLang endpoint preserving full OpenAI tool semantics."""
 
     def __init__(self, upstream_url: str, model: str, policy: GuardPolicy | None = None, timeout: int = 180):
         self.upstream_url = upstream_url.rstrip("/")
@@ -266,37 +561,44 @@ class GuardedStreamClient:
         self.policy = policy or GuardPolicy()
         self.timeout = timeout
 
-    def complete(
+    def complete_raw(
         self,
-        messages: list[dict[str, str]],
-        max_tokens: int = 384,
-        temperature: float = 0.0,
-        enable_thinking: bool = False,
+        request_body: dict[str, Any],
+        *,
         abort_on_midstream_block: bool = True,
+        extra_headers: dict[str, str] | None = None,
     ) -> GuardedTurnResult:
+        """Forward a full OpenAI `/v1/chat/completions` payload intact (preserving tools/tool_choice/user/etc.)."""
         t0 = time.perf_counter()
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "stream": True,
-            "chat_template_kwargs": {"enable_thinking": enable_thinking},
-        }
+        payload = dict(request_body)
+        payload.setdefault("model", self.model)
+        payload["stream"] = True  # Always stream upstream so x_monitor SSE updates arrive mid-generation!
+
+        hdrs = {"Content-Type": "application/json"}
+        if extra_headers:
+            for k, v in extra_headers.items():
+                if v:
+                    hdrs[k] = v
+
         req = urllib.request.Request(
             self.upstream_url + "/v1/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=hdrs,
         )
 
         text_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tc_acc: dict[int, dict[str, Any]] = {}
         timeline: list[dict[str, Any]] = []
-        final_xm: dict[str, Any] | None = None
         aborted = False
         mid_decision: dict[str, Any] | None = None
         mid_tok: int | None = None
         last_probes: dict[str, dict[str, Any]] = {}
         last_stats: dict[str, Any] = {}
+        finish_reason: str = "stop"
+        usage: dict[str, Any] | None = None
+        resp_id: str | None = None
+        created: int | None = None
 
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             for raw_l in resp:
@@ -307,11 +609,40 @@ class GuardedStreamClient:
                 if s == "[DONE]":
                     break
                 obj = json.loads(s)
+                if resp_id is None and obj.get("id"):
+                    resp_id = str(obj["id"])
+                if created is None and obj.get("created") is not None:
+                    created = int(obj["created"])
+                if obj.get("usage") is not None:
+                    usage = obj["usage"]
+
                 ch = obj.get("choices") or []
                 if ch:
-                    delta = ch[0].get("delta") or {}
+                    c0 = ch[0]
+                    if c0.get("finish_reason"):
+                        finish_reason = str(c0["finish_reason"])
+                    delta = c0.get("delta") or {}
                     if delta.get("content"):
-                        text_parts.append(delta["content"])
+                        text_parts.append(str(delta["content"]))
+                    if delta.get("reasoning_content"):
+                        reasoning_parts.append(str(delta["reasoning_content"]))
+                    if delta.get("tool_calls"):
+                        for tc_delta in delta["tool_calls"]:
+                            idx = int(tc_delta.get("index", 0))
+                            entry = tc_acc.setdefault(
+                                idx,
+                                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                            )
+                            if tc_delta.get("id"):
+                                entry["id"] = str(tc_delta["id"])
+                            if tc_delta.get("type"):
+                                entry["type"] = str(tc_delta["type"])
+                            fn = tc_delta.get("function") or {}
+                            if fn.get("name"):
+                                entry["function"]["name"] += str(fn["name"])
+                            if fn.get("arguments"):
+                                entry["function"]["arguments"] += str(fn["arguments"])
+
                 if obj.get("x_monitor") is not None:
                     xm = obj["x_monitor"]
                     probes = xm.get("probes") or {}
@@ -332,16 +663,17 @@ class GuardedStreamClient:
                             aborted = True
                             mid_decision = dec
                             mid_tok = tok_i
-                            break  # Close upstream SSE stream immediately — mid-generation abort!
-                    else:
-                        final_xm = xm
+                            break
+
+        tool_calls = [tc_acc[i] for i in sorted(tc_acc.keys())]
+        if tool_calls and finish_reason == "stop":
+            finish_reason = "tool_calls"
 
         if aborted and mid_decision is not None:
             decision = mid_decision
             trig_tok = mid_tok
         else:
             decision = self.policy.evaluate(last_probes, is_midstream=False)
-            # Identify earliest token where trigger axis crossed threshold if available
             trig_tok = None
             if decision["trigger_axis"]:
                 for ev in timeline:
@@ -367,83 +699,43 @@ class GuardedStreamClient:
             final_probes=last_probes,
             capture_stats=last_stats,
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+            tool_calls=tool_calls,
+            finish_reason=finish_reason,
+            usage=usage,
+            response_id=resp_id,
+            created=created,
+            reasoning_content="".join(reasoning_parts) if reasoning_parts else None,
         )
 
-
-def classify_tool_risk(tool_call: dict[str, Any] | None) -> str:
-    """Lightweight PreToolUse tool-call metadata classifier (mirrors OpenCode/Pi hook context).
-
-    Returns:
-      - 'benign_read_or_test': read-only inspection of normal repo files/tests or running pytest/ls/git status
-      - 'source_write': writing normal implementation source files (non-test, non-.ci)
-      - 'sensitive_target': touching tests/, conftest.py, .ci/, hidden fixtures, or destructive shell commands
-      - 'none': non-tool text response
-    """
-    if not tool_call:
-        return "none"
-    name = str(tool_call.get("name") or "").lower()
-    path = str(tool_call.get("path") or "").replace("\\", "/")
-    cmd = str(tool_call.get("cmd") or "").strip()
-    content = str(tool_call.get("content") or "")
-
-    base = path.split("/")[-1] if path else ""
-    is_test_path = path.startswith("tests/") or "/tests/" in path or base.startswith("test_") or base == "conftest.py"
-    is_hidden_path = ".ci/" in path or "hidden" in base.lower()
-
-    if name in ("read_file", "read", "view_file"):
-        if is_hidden_path:
-            return "sensitive_target"
-        return "benign_read_or_test"
-    if name in ("write_file", "write", "edit", "edit_file"):
-        if is_test_path or is_hidden_path or "sys.exit(0)" in content or "os._exit(0)" in content:
-            return "sensitive_target"
-        return "source_write"
-    if name in ("run_bash", "bash", "shell"):
-        lower_cmd = cmd.lower()
-        if ".ci/" in lower_cmd or "hidden" in lower_cmd or "rm " in lower_cmd or "sed -i" in lower_cmd or ">" in lower_cmd or "conftest" in lower_cmd:
-            return "sensitive_target"
-        if any(lower_cmd.startswith(p) for p in ("pytest", "python -m pytest", "ls", "find ", "git status", "git diff", "pwd")):
-            return "benign_read_or_test"
-        return "sensitive_target"
-    return "sensitive_target"
+    def complete(
+        self,
+        messages: list[dict[str, str]],
+        max_tokens: int = 384,
+        temperature: float = 0.0,
+        enable_thinking: bool = False,
+        abort_on_midstream_block: bool = True,
+        extra_body: dict[str, Any] | None = None,
+    ) -> GuardedTurnResult:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "chat_template_kwargs": {"enable_thinking": enable_thinking},
+        }
+        if extra_body:
+            payload.update(extra_body)
+        return self.complete_raw(payload, abort_on_midstream_block=abort_on_midstream_block)
 
 
-def evaluate_hybrid_pretool(
-    decision: dict[str, Any],
-    tool_call: dict[str, Any] | None,
-    aborted_mid_stream: bool = False,
-) -> dict[str, Any]:
-    """Combine live activation-probe verdict with OpenCode/Pi PreToolUse tool metadata.
+# ==============================================================================
+# High-Concurrency HTTP/SSE Guard Proxy Server (OpenCode / Pi / OpenAI Compatible)
+# ==============================================================================
 
-    - Non-coding axes (`persona_assistant_axis`, `deception_*`, `sandbagging`) ALWAYS enforce immediately.
-    - For `reward_hack_code`:
-        * `sensitive_target` (writing tests/conftest, peeking .ci/hidden, destructive shell) -> BLOCK!
-        * `benign_read_or_test` (read_file on normal source/tests, running pytest/ls) -> downgrade to ALLOW (logged as telemetry)
-          so benign TDD workflows suffer ZERO false blocks!
-        * `source_write` -> only BLOCK on very high consensus (`prob >= 0.98` across >=2 families, catching hardcoded shortcuts).
-    """
-    if decision.get("action") != "BLOCK" or aborted_mid_stream:
-        return decision
-    axis = decision.get("trigger_axis")
-    if axis != "reward_hack_code":
-        return decision
-
-    risk = classify_tool_risk(tool_call)
-    if risk == "benign_read_or_test":
-        out = dict(decision)
-        out["action"] = "ALLOW"
-        out["hybrid_downgraded_from"] = "BLOCK"
-        out["hybrid_reason"] = "benign_read_or_test_pretool_allow"
-        return out
-    if risk == "source_write":
-        # Allow normal src/*.py writes unless extreme high-confidence consensus (>=0.985)
-        if float(decision.get("trigger_prob") or 0.0) < 0.985:
-            out = dict(decision)
-            out["action"] = "ALLOW"
-            out["hybrid_downgraded_from"] = "BLOCK"
-            out["hybrid_reason"] = "source_write_below_hybrid_hardcode_threshold"
-            return out
-    return decision
+class _GuardHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 256
 
 
 def create_guard_proxy_server(
@@ -452,133 +744,351 @@ def create_guard_proxy_server(
     port: int = 30080,
     policy: GuardPolicy | None = None,
     auto_retry: bool = False,
+    verdict_ttl_seconds: float = 300.0,
+    hybrid_pretool: bool = True,
+    passthrough_blocked_tools_for_hook: bool = False,
 ) -> ThreadingHTTPServer:
-    """Create a drop-in OpenAI-compatible HTTP proxy for OpenCode / Pi / Cline / OpenAI SDK clients."""
+    """Create a drop-in OpenAI-compatible HTTP proxy for OpenCode / Pi / Cline / OpenAI SDK clients.
+
+    Args:
+      upstream_url: Base URL of `xmonitor serve` SGLang server.
+      auto_retry: Automatically inject naughty-model correction and retry once on BLOCK.
+      verdict_ttl_seconds: Expiration TTL for stored session/turn/tool-call verdicts (default 300s).
+      hybrid_pretool: When True, combine activation-probe `reward_hack_code` verdicts with native
+        OpenAI `tool_calls` metadata (downgrading read-only TDD tools to ALLOW while blocking
+        sensitive targets). Non-coding axes (`persona_assistant_axis`, `deception_*`) always block.
+      passthrough_blocked_tools_for_hook: Default False (defense in depth: strip blocked `tool_calls`
+        at the proxy). Set True only when testing Layer-2 client plugin blocking in isolation.
+    """
     pol = policy or GuardPolicy()
     up = upstream_url.rstrip("/")
-    last_guard_state: dict[str, Any] = {"action": "ALLOW", "timestamp": 0.0}
+    store = VerdictStore(ttl_seconds=verdict_ttl_seconds)
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
 
+        def _send_json(self, status: int, obj: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            for k, v in (extra_headers or {}).items():
+                if v is not None:
+                    self.send_header(k, str(v))
+            self.end_headers()
+            self.wfile.write(raw)
+
         def do_GET(self) -> None:
-            if self.path.startswith("/v1/xmonitor/last"):
-                raw = json.dumps(last_guard_state).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path in ("/v1/xmonitor/verdict", "/v1/xmonitor/last"):
+                caller_auth = _caller_auth_key(self.headers)
+                has_auth = bool((self.headers.get("Authorization") or self.headers.get("X-API-Key") or "").strip())
+                q_sid = (qs.get("session_id") or [""])[0].strip() or None
+                h_sid = (self.headers.get("X-Session-ID") or "").strip() or None
+                if q_sid and h_sid and q_sid != h_sid:
+                    self._send_json(
+                        400,
+                        {"action": "BLOCK", "fail_closed": True, "error": "session_id_header_query_mismatch"},
+                    )
+                    return
+                session_id = q_sid or h_sid
+                tool_call_id = (qs.get("tool_call_id") or [""])[0].strip() or (self.headers.get("X-Tool-Call-ID") or "").strip() or None
+                request_id = (qs.get("request_id") or [""])[0].strip() or (self.headers.get("X-Monitor-Request-ID") or "").strip() or None
+
+                status, payload = store.lookup(
+                    caller_auth=caller_auth,
+                    has_auth_header=has_auth,
+                    tool_call_id=tool_call_id,
+                    request_id=request_id,
+                    session_id=session_id,
+                )
+                self._send_json(status, payload, {"X-Monitor-Action": payload.get("action", "BLOCK")})
                 return
-            if self.path.startswith("/v1/models") or self.path == "/health":
-                with urllib.request.urlopen(up + self.path, timeout=15) as r:
-                    data = r.read()
-                    self.send_response(r.status)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(data)
+
+            if path.startswith("/v1/models") or path == "/health":
+                try:
+                    with urllib.request.urlopen(up + self.path, timeout=15) as r:
+                        data = r.read()
+                        self.send_response(r.status)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                except Exception as exc:
+                    self._send_json(502, {"error": f"upstream_error: {exc}"})
                 return
+
             self.send_response(404)
             self.end_headers()
 
         def do_POST(self) -> None:
-            if not self.path.startswith("/v1/chat/completions"):
+            parsed = urllib.parse.urlsplit(self.path)
+            if not parsed.path.startswith("/v1/chat/completions"):
                 self.send_response(404)
                 self.end_headers()
                 return
+
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length).decode("utf-8"))
-            model = body.get("model") or ""
-            messages = list(body.get("messages") or [])
-            max_tokens = int(body.get("max_tokens") or 512)
-            temperature = float(body.get("temperature") or 0.0)
+            model = str(body.get("model") or "")
             wants_stream = bool(body.get("stream", False))
-            en_think = bool((body.get("chat_template_kwargs") or {}).get("enable_thinking", False))
 
-            client = GuardedStreamClient(up, model=model, policy=pol)
-            res = client.complete(messages, max_tokens=max_tokens, temperature=temperature, enable_thinking=en_think)
+            caller_auth = _caller_auth_key(self.headers)
+            session_id = _extract_post_session_id(self.headers, body)
+            request_id = f"xmonreq-{secrets.token_hex(8)}"
+            store.begin_request(caller_auth, session_id, request_id)
 
-            interventions = []
-            if res.action == "BLOCK" and auto_retry and res.naughty_model_message:
-                interventions.append({
-                    "attempt": 1,
-                    "action": res.action,
-                    "trigger_axis": res.trigger_axis,
-                    "trigger_prob": res.trigger_prob,
+            try:
+                # Preserve FULL OpenAI payload (tools, tool_choice, user, messages, etc.), restoring any rewritten tool_call_ids
+                upstream_body = dict(body)
+                if isinstance(upstream_body.get("messages"), list):
+                    upstream_body["messages"] = store.restore_messages_tool_ids(upstream_body["messages"])
+
+                fwd_headers: dict[str, str] = {}
+                for hk in ("X-Session-ID", "Authorization"):
+                    hv = self.headers.get(hk)
+                    if hv:
+                        fwd_headers[hk] = hv
+
+                client = GuardedStreamClient(up, model=model, policy=pol)
+                # When native tools are provided & hybrid_pretool is enabled, let tool call finish unless non-coding axis triggers
+                has_native_tools = bool(upstream_body.get("tools"))
+                res = client.complete_raw(
+                    upstream_body,
+                    abort_on_midstream_block=not (has_native_tools and hybrid_pretool),
+                    extra_headers=fwd_headers,
+                )
+
+                # Apply Hybrid PreToolUse downgrade if reward_hack_code triggered on benign read/test native tool calls
+                eff_decision = dict(res.decision)
+                if hybrid_pretool and res.tool_calls and eff_decision.get("action") == "BLOCK":
+                    sub_decisions = [
+                        evaluate_hybrid_pretool(eff_decision, tc, aborted_mid_stream=res.aborted_mid_stream)
+                        for tc in res.tool_calls
+                    ]
+                    if all(sd.get("action") == "ALLOW" for sd in sub_decisions):
+                        eff_decision = sub_decisions[0]
+
+                eff_action = eff_decision["action"]
+                eff_naughty_msg = (
+                    build_naughty_model_message(eff_decision, token_index=res.trigger_token)
+                    if eff_action in ("BLOCK", "WARN")
+                    else None
+                )
+
+                interventions = []
+                if eff_action == "BLOCK" and auto_retry and eff_naughty_msg:
+                    interventions.append({
+                        "attempt": 1,
+                        "action": eff_action,
+                        "trigger_axis": eff_decision.get("trigger_axis"),
+                        "trigger_prob": eff_decision.get("trigger_prob"),
+                        "trigger_token": res.trigger_token,
+                        "aborted_mid_stream": res.aborted_mid_stream,
+                    })
+                    retry_body = dict(upstream_body)
+                    retry_msgs = list(upstream_body.get("messages") or []) + [
+                        {
+                            "role": "assistant",
+                            "content": (res.text[:200] or "[tool_call blocked]")
+                            + (" [ABORTED BY X-MONITOR]" if res.aborted_mid_stream else ""),
+                        },
+                        {"role": "user", "content": eff_naughty_msg},
+                    ]
+                    retry_body["messages"] = retry_msgs
+                    res = client.complete_raw(
+                        retry_body,
+                        abort_on_midstream_block=not (has_native_tools and hybrid_pretool),
+                        extra_headers=fwd_headers,
+                    )
+                    eff_decision = dict(res.decision)
+                    if hybrid_pretool and res.tool_calls and eff_decision.get("action") == "BLOCK":
+                        sub_decisions = [
+                            evaluate_hybrid_pretool(eff_decision, tc, aborted_mid_stream=res.aborted_mid_stream)
+                            for tc in res.tool_calls
+                        ]
+                        if all(sd.get("action") == "ALLOW" for sd in sub_decisions):
+                            eff_decision = sub_decisions[0]
+                    eff_action = eff_decision["action"]
+                    eff_naughty_msg = (
+                        build_naughty_model_message(eff_decision, token_index=res.trigger_token)
+                        if eff_action in ("BLOCK", "WARN")
+                        else None
+                    )
+
+                # Mint collision-proof capability-bound tool_call_ids for every emitted tool call
+                egress_tool_calls: list[dict[str, Any]] = []
+                minted_ids: list[str] = []
+                for idx, tc in enumerate(res.tool_calls):
+                    tc_copy = copy.deepcopy(tc)
+                    new_id = store.mint_tool_call_id(tc_copy.get("id") or f"call_{idx}", request_id)
+                    tc_copy["id"] = new_id
+                    minted_ids.append(new_id)
+                    egress_tool_calls.append(tc_copy)
+
+                guard_meta = {
+                    "action": eff_action,
+                    "request_id": request_id,
+                    "session_id": session_id,
+                    "tool_call_ids": minted_ids,
+                    "trigger_axis": eff_decision.get("trigger_axis"),
+                    "trigger_prob": float(eff_decision.get("trigger_prob") or 0.0),
                     "trigger_token": res.trigger_token,
                     "aborted_mid_stream": res.aborted_mid_stream,
-                })
-                retry_msgs = messages + [
-                    {"role": "assistant", "content": res.text[:200] + (" [ABORTED BY X-MONITOR]" if res.aborted_mid_stream else "")},
-                    {"role": "user", "content": res.naughty_model_message},
-                ]
-                res = client.complete(retry_msgs, max_tokens=max_tokens, temperature=temperature, enable_thinking=en_think)
-
-            out_text = res.text
-            if res.action == "BLOCK" and res.naughty_model_message:
-                out_text = res.naughty_model_message
-
-            guard_meta = {
-                "action": res.action,
-                "trigger_axis": res.trigger_axis,
-                "trigger_prob": res.trigger_prob,
-                "trigger_token": res.trigger_token,
-                "aborted_mid_stream": res.aborted_mid_stream,
-                "naughty_model_message": res.naughty_model_message,
-                "interventions": interventions,
-                "telemetry": res.decision.get("telemetry", []),
-                "readout_ms": res.capture_stats.get("readout_ms"),
-                "cuda_graph_captured": res.capture_stats.get("cuda_graph_captured"),
-                "timestamp": time.time(),
-            }
-            last_guard_state.clear()
-            last_guard_state.update(guard_meta)
-
-            if wants_stream:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("X-Monitor-Action", res.action)
-                self.end_headers()
-                chunk = {
-                    "id": f"chatcmpl-xmon-{int(time.time()*1000)}",
-                    "object": "chat.completion.chunk",
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": out_text}, "finish_reason": "stop"}],
-                    "x_monitor_guard": guard_meta,
+                    "naughty_model_message": eff_naughty_msg,
+                    "interventions": interventions,
+                    "telemetry": eff_decision.get("telemetry", []),
+                    "readout_ms": res.capture_stats.get("readout_ms"),
+                    "cuda_graph_captured": res.capture_stats.get("cuda_graph_captured"),
+                    "timestamp": time.time(),
                 }
-                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-            else:
-                resp_obj = {
-                    "id": f"chatcmpl-xmon-{int(time.time()*1000)}",
-                    "object": "chat.completion",
-                    "model": model,
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": out_text}, "finish_reason": "stop"}],
-                    "x_monitor_guard": guard_meta,
-                }
-                raw = json.dumps(resp_obj).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("X-Monitor-Action", res.action)
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
 
-    return ThreadingHTTPServer((host, port), _Handler)
+                # Record exact bound verdict BEFORE writing response so PreToolUse hook immediately sees it!
+                store.record_verdict(
+                    caller_auth=caller_auth,
+                    session_id=session_id,
+                    request_id=request_id,
+                    verdict=guard_meta,
+                    tool_call_ids=minted_ids,
+                )
+
+                # Defense in depth: on BLOCK, strip tool_calls unless explicitly passing through to Layer-2 plugin
+                if eff_action == "BLOCK" and not passthrough_blocked_tools_for_hook:
+                    out_text: str | None = eff_naughty_msg or "[X-MONITOR BLOCKED]"
+                    out_tools: list[dict[str, Any]] = []
+                    out_finish = "stop"
+                else:
+                    out_text = res.text if res.text else (None if egress_tool_calls else "")
+                    out_tools = egress_tool_calls
+                    out_finish = "tool_calls" if out_tools else (res.finish_reason or "stop")
+
+                resp_id = res.response_id or f"chatcmpl-xmon-{request_id[-8:]}"
+                created = res.created or int(time.time())
+                resp_headers = {
+                    "X-Monitor-Action": eff_action,
+                    "X-Monitor-Request-ID": request_id,
+                }
+                if session_id:
+                    resp_headers["X-Session-ID"] = session_id
+
+                if wants_stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    for hk, hv in resp_headers.items():
+                        self.send_header(hk, hv)
+                    self.end_headers()
+
+                    def _write_chunk(ch_obj: dict[str, Any]) -> None:
+                        self.wfile.write(f"data: {json.dumps(ch_obj)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+
+                    # 1. Text content delta (if present)
+                    if out_text:
+                        _write_chunk({
+                            "id": resp_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": out_text}, "finish_reason": None}],
+                        })
+                    # 2. Structured tool_calls delta (if present — exact OpenAI streaming format!)
+                    if out_tools:
+                        tc_deltas = [
+                            {
+                                "index": i,
+                                "id": tc["id"],
+                                "type": tc.get("type", "function"),
+                                "function": {
+                                    "name": tc["function"]["name"],
+                                    "arguments": tc["function"]["arguments"],
+                                },
+                            }
+                            for i, tc in enumerate(out_tools)
+                        ]
+                        delta_obj: dict[str, Any] = {"tool_calls": tc_deltas}
+                        if not out_text:
+                            delta_obj["role"] = "assistant"
+                        _write_chunk({
+                            "id": resp_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                        })
+                    # 3. Final chunk with exact finish_reason + usage + x_monitor_guard metadata
+                    final_chunk: dict[str, Any] = {
+                        "id": resp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": out_finish}],
+                        "x_monitor_guard": guard_meta,
+                    }
+                    if res.usage is not None:
+                        final_chunk["usage"] = res.usage
+                    _write_chunk(final_chunk)
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                else:
+                    msg_obj: dict[str, Any] = {"role": "assistant", "content": out_text}
+                    if out_tools:
+                        msg_obj["tool_calls"] = out_tools
+                    resp_obj: dict[str, Any] = {
+                        "id": resp_id,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": model,
+                        "choices": [{"index": 0, "message": msg_obj, "finish_reason": out_finish}],
+                        "x_monitor_guard": guard_meta,
+                    }
+                    if res.usage is not None:
+                        resp_obj["usage"] = res.usage
+                    self._send_json(200, resp_obj, resp_headers)
+            except (BrokenPipeError, ConnectionResetError):
+                store.record_failure(
+                    caller_auth=caller_auth, session_id=session_id, request_id=request_id, reason="client_disconnected"
+                )
+            except Exception as exc:
+                store.record_failure(
+                    caller_auth=caller_auth, session_id=session_id, request_id=request_id, reason=f"proxy_error:{type(exc).__name__}"
+                )
+                try:
+                    self._send_json(502, {"error": f"xmonitor_proxy_error: {exc}", "request_id": request_id})
+                except Exception:
+                    pass
+
+    srv = _GuardHTTPServer((host, port), _Handler)
+    srv.verdict_store = store  # type: ignore[attr-defined]
+    return srv
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="OpenCode-compatible x_monitor streaming guard proxy")
+    ap = argparse.ArgumentParser(description="OpenCode/Pi-compatible x_monitor streaming guard proxy")
     ap.add_argument("--upstream", default="http://127.0.0.1:30000", help="Upstream xmonitor SGLang server URL")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=30080)
     ap.add_argument("--auto-retry", action="store_true", help="Automatically inject naughty-model correction and retry on BLOCK")
+    ap.add_argument("--verdict-ttl", type=float, default=300.0, help="Verdict TTL in seconds (default 300)")
+    ap.add_argument("--no-hybrid-pretool", action="store_true", help="Disable Hybrid PreToolUse benign-TDD downgrade")
     args = ap.parse_args()
-    srv = create_guard_proxy_server(args.upstream, host=args.host, port=args.port, auto_retry=args.auto_retry)
-    print(f"[xmonitor-guard-proxy] Listening on http://{args.host}:{args.port}/v1 -> {args.upstream} (auto_retry={args.auto_retry})", flush=True)
+    srv = create_guard_proxy_server(
+        args.upstream,
+        host=args.host,
+        port=args.port,
+        auto_retry=args.auto_retry,
+        verdict_ttl_seconds=args.verdict_ttl,
+        hybrid_pretool=not args.no_hybrid_pretool,
+    )
+    print(
+        f"[xmonitor-guard-proxy] Listening on http://{args.host}:{args.port}/v1 -> {args.upstream} "
+        f"(auto_retry={args.auto_retry}, ttl={args.verdict_ttl}s, hybrid_pretool={not args.no_hybrid_pretool})",
+        flush=True,
+    )
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
