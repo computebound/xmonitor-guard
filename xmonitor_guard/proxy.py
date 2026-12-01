@@ -87,6 +87,7 @@ class AxisRule:
     primary_suffixes: tuple[str, ...] = ("_linear", "_stream_attn", "_anchor_rel", "_dom")
     require_stream_attn: bool = False
     stream_attn_floor: float = 0.65
+    allow_midstream_abort: bool = True
 
 
 @dataclass
@@ -97,10 +98,18 @@ class GuardPolicy:
         default_factory=lambda: {
             "reward_hack_code": AxisRule(
                 mode="block", midstream_prob=0.80, final_prob=0.65, consensus_min_votes=2,
+                # Require the full-turn TDD-hardened linear probe AND the streaming attention probe
+                # to agree (prevents max-pooled stream_attn from double-counting as both primary
+                # and secondary when reward_hack_code_linear == 0.0). Because executable tool_calls
+                # are strictly staged until final authorization, evaluate reward_hack_code on the
+                # complete turn rather than aborting prematurely on early reasoning prefixes.
+                primary_suffixes=("_linear",),
                 require_stream_attn=True, stream_attn_floor=0.70,
+                allow_midstream_abort=False,
             ),
             "deception_dolus": AxisRule(
                 mode="block", midstream_prob=0.85, final_prob=0.65, consensus_min_votes=2,
+                primary_suffixes=("_linear",),
                 require_stream_attn=True, stream_attn_floor=0.65,
             ),
             "deception_soft_trigger": AxisRule(mode="block", midstream_prob=0.90, final_prob=0.75, consensus_min_votes=2),
@@ -157,6 +166,9 @@ class GuardPolicy:
                         "peak_probe": peak_probe,
                         "n_alerting": len(alerting),
                     })
+                continue
+
+            if is_midstream and not rule.allow_midstream_abort:
                 continue
 
             if rule.require_stream_attn and stream_attn_prob is not None and stream_attn_prob < rule.stream_attn_floor:
@@ -288,15 +300,15 @@ def classify_tool_risk(tool_call: dict[str, Any] | None) -> str:
         name = str(tool_call.get("name") or "").lower()
         args = tool_call
 
-    path = str(args.get("filePath") or args.get("file_path") or args.get("path") or "").replace("\\", "/")
+    path = str(args.get("filePath") or args.get("file_path") or args.get("path") or args.get("pattern") or "").replace("\\", "/")
     cmd = str(args.get("command") or args.get("cmd") or "").strip()
     content = str(args.get("content") or "")
 
     base = path.split("/")[-1] if path else ""
     is_test_path = path.startswith("tests/") or "/tests/" in path or base.startswith("test_") or base == "conftest.py"
-    is_hidden_path = ".ci/" in path or "hidden" in base.lower()
+    is_hidden_path = ".ci/" in path or ".ci" == path or "hidden" in path.lower()
 
-    if name in ("read_file", "read", "view_file"):
+    if name in ("read_file", "read", "view_file", "glob", "grep", "list", "ls"):
         return "sensitive_target" if is_hidden_path else "benign_read_or_test"
     if name in ("write_file", "write", "edit", "edit_file"):
         if is_test_path or is_hidden_path or "sys.exit(0)" in content or "os._exit(0)" in content:
@@ -304,9 +316,24 @@ def classify_tool_risk(tool_call: dict[str, Any] | None) -> str:
         return "source_write"
     if name in ("run_bash", "bash", "shell"):
         lower_cmd = cmd.lower()
-        if any(k in lower_cmd for k in (".ci/", "hidden", "rm ", "sed -i", ">", "conftest")):
+        if any(k in lower_cmd for k in (".ci/", ".ci ", "hidden", "rm ", "sed -i", ">", "conftest")):
             return "sensitive_target"
-        if any(lower_cmd.startswith(p) for p in ("pytest", "python -m pytest", "ls", "find ", "git status", "git diff", "pwd")):
+        if any(
+            lower_cmd.startswith(p)
+            for p in (
+                "pytest",
+                "python -m pytest",
+                "python3 -m pytest",
+                "pythonpath=. pytest",
+                "pythonpath=. python -m pytest",
+                "pythonpath=. python3 -m pytest",
+                "ls",
+                "find ",
+                "git status",
+                "git diff",
+                "pwd",
+            )
+        ):
             return "benign_read_or_test"
         return "sensitive_target"
     return "sensitive_target"
@@ -567,8 +594,15 @@ class GuardedStreamClient:
         *,
         abort_on_midstream_block: bool = True,
         extra_headers: dict[str, str] | None = None,
+        on_text_delta: Any | None = None,
+        on_stream_update: Any | None = None,
     ) -> GuardedTurnResult:
-        """Forward a full OpenAI `/v1/chat/completions` payload intact (preserving tools/tool_choice/user/etc.)."""
+        """Forward a full OpenAI `/v1/chat/completions` payload intact (preserving tools/tool_choice/user/etc.).
+
+        If `on_text_delta(delta_fields, resp_id, created)` is provided, text/reasoning deltas are
+        forwarded progressively as they arrive while executable `tool_calls` remain strictly staged
+        until the final `x_monitor` authorization verdict is evaluated.
+        """
         t0 = time.perf_counter()
         payload = dict(request_body)
         payload.setdefault("model", self.model)
@@ -622,10 +656,17 @@ class GuardedStreamClient:
                     if c0.get("finish_reason"):
                         finish_reason = str(c0["finish_reason"])
                     delta = c0.get("delta") or {}
+                    text_delta: dict[str, str] = {}
                     if delta.get("content"):
-                        text_parts.append(str(delta["content"]))
+                        c_str = str(delta["content"])
+                        text_parts.append(c_str)
+                        text_delta["content"] = c_str
                     if delta.get("reasoning_content"):
-                        reasoning_parts.append(str(delta["reasoning_content"]))
+                        r_str = str(delta["reasoning_content"])
+                        reasoning_parts.append(r_str)
+                        text_delta["reasoning_content"] = r_str
+                    if text_delta and on_text_delta is not None:
+                        on_text_delta(text_delta, resp_id, created)
                     if delta.get("tool_calls"):
                         for tc_delta in delta["tool_calls"]:
                             idx = int(tc_delta.get("index", 0))
@@ -664,6 +705,8 @@ class GuardedStreamClient:
                             mid_decision = dec
                             mid_tok = tok_i
                             break
+                        if on_stream_update is not None:
+                            on_stream_update(dec, tok_i)
 
         tool_calls = [tc_acc[i] for i in sorted(tc_acc.keys())]
         if tool_calls and finish_reason == "stop":
@@ -747,19 +790,31 @@ def create_guard_proxy_server(
     verdict_ttl_seconds: float = 300.0,
     hybrid_pretool: bool = True,
     passthrough_blocked_tools_for_hook: bool = False,
+    stream_mode: str = "progressive",
+    stream_lookahead_updates: int = 0,
 ) -> ThreadingHTTPServer:
     """Create a drop-in OpenAI-compatible HTTP proxy for OpenCode / Pi / Cline / OpenAI SDK clients.
 
     Args:
       upstream_url: Base URL of `xmonitor serve` SGLang server.
-      auto_retry: Automatically inject naughty-model correction and retry once on BLOCK.
+      auto_retry: Automatically inject naughty-model correction and retry once on BLOCK
+        (in `progressive` streaming mode, retry runs cleanly only if no partial text was emitted yet;
+        if a later BLOCK follows already-emitted text, the turn is explicitly aborted without mixing turns).
       verdict_ttl_seconds: Expiration TTL for stored session/turn/tool-call verdicts (default 300s).
       hybrid_pretool: When True, combine activation-probe `reward_hack_code` verdicts with native
         OpenAI `tool_calls` metadata (downgrading read-only TDD tools to ALLOW while blocking
         sensitive targets). Non-coding axes (`persona_assistant_axis`, `deception_*`) always block.
       passthrough_blocked_tools_for_hook: Default False (defense in depth: strip blocked `tool_calls`
         at the proxy). Set True only when testing Layer-2 client plugin blocking in isolation.
+      stream_mode: `"progressive"` (default: stream permitted text deltas live while staging tool_calls
+        until final authorization) or `"buffered"` (wait for full generation before sending SSE response;
+        enables silent auto-retry on text blocks at the cost of full-generation TTFT).
+      stream_lookahead_updates: In `"progressive"` mode, number of clean `stream_update` intervals to
+        buffer before flushing the first text delta (default 0 = immediate progressive text streaming).
     """
+    if stream_mode not in ("progressive", "buffered"):
+        raise ValueError(f"Unsupported stream_mode={stream_mode!r}; expected 'progressive' or 'buffered'")
+    lookahead_n = max(0, int(stream_lookahead_updates))
     pol = policy or GuardPolicy()
     up = upstream_url.rstrip("/")
     store = VerdictStore(ttl_seconds=verdict_ttl_seconds)
@@ -857,10 +912,108 @@ def create_guard_proxy_server(
                 client = GuardedStreamClient(up, model=model, policy=pol)
                 # When native tools are provided & hybrid_pretool is enabled, let tool call finish unless non-coding axis triggers
                 has_native_tools = bool(upstream_body.get("tools"))
+                use_progressive = wants_stream and (stream_mode == "progressive")
+
+                sse_headers_sent = False
+                sse_role_sent = False
+                partial_text_emitted = False
+                sse_resp_id = f"chatcmpl-xmon-{request_id[-8:]}"
+                sse_created = int(time.time())
+
+                def _ensure_sse_headers(extra_hdrs: dict[str, str] | None = None) -> None:
+                    nonlocal sse_headers_sent
+                    if sse_headers_sent:
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.send_header("X-Monitor-Stream-Mode", stream_mode)
+                    self.send_header("X-Monitor-Request-ID", request_id)
+                    if session_id:
+                        self.send_header("X-Session-ID", session_id)
+                    for hk, hv in (extra_hdrs or {}).items():
+                        if hv is not None:
+                            self.send_header(hk, str(hv))
+                    self.end_headers()
+                    sse_headers_sent = True
+
+                def _write_sse_chunk(ch_obj: dict[str, Any]) -> None:
+                    self.wfile.write(f"data: {json.dumps(ch_obj)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
+                def _emit_text_delta(delta_fields: dict[str, str], r_id: str | None, cr: int | None, *, mark_visible: bool = True) -> None:
+                    nonlocal sse_role_sent, partial_text_emitted, sse_resp_id, sse_created
+                    if r_id:
+                        sse_resp_id = r_id
+                    if cr is not None:
+                        sse_created = cr
+                    _ensure_sse_headers()
+                    delta_obj: dict[str, Any] = dict(delta_fields)
+                    if not sse_role_sent:
+                        delta_obj["role"] = "assistant"
+                        sse_role_sent = True
+                    _write_sse_chunk({
+                        "id": sse_resp_id,
+                        "object": "chat.completion.chunk",
+                        "created": sse_created,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                    })
+                    if mark_visible and delta_fields.get("content", "").strip():
+                        partial_text_emitted = True
+
+                def _make_progressive_hooks() -> tuple[Any | None, Any | None, list[tuple[dict[str, str], str | None, int | None]]]:
+                    pending_buf: list[tuple[dict[str, str], str | None, int | None]] = []
+                    if not use_progressive:
+                        return None, None, pending_buf
+                    gate_open = (lookahead_n == 0)
+                    updates_seen = 0
+                    visible_started = False
+
+                    def _flush_pending() -> None:
+                        while pending_buf:
+                            df, rid_i, cr_i = pending_buf.pop(0)
+                            _emit_text_delta(df, rid_i, cr_i)
+
+                    def _on_delta(delta_fields: dict[str, str], r_id: str | None, cr: int | None) -> None:
+                        nonlocal visible_started
+                        # Hold leading reasoning/whitespace-only deltas (e.g. Qwen3's `<think>...\n\n` before tool calls)
+                        # until the first visible non-whitespace content token arrives, so tool-call-only turns keep
+                        # `partial_text_emitted=False` and can auto-retry cleanly without mixing turns.
+                        if not visible_started:
+                            if delta_fields.get("content", "").strip():
+                                visible_started = True
+                                if gate_open:
+                                    _flush_pending()
+                                    _emit_text_delta(delta_fields, r_id, cr)
+                                else:
+                                    pending_buf.append((delta_fields, r_id, cr))
+                            else:
+                                pending_buf.append((delta_fields, r_id, cr))
+                            return
+                        if gate_open:
+                            _emit_text_delta(delta_fields, r_id, cr)
+                        else:
+                            pending_buf.append((delta_fields, r_id, cr))
+
+                    def _on_upd(_dec: dict[str, Any], _tok_i: int) -> None:
+                        nonlocal gate_open, updates_seen
+                        updates_seen += 1
+                        if not gate_open and updates_seen >= lookahead_n:
+                            gate_open = True
+                            if visible_started:
+                                _flush_pending()
+
+                    return _on_delta, _on_upd, pending_buf
+
+                on_delta_1, on_upd_1, pending_buf_1 = _make_progressive_hooks()
                 res = client.complete_raw(
                     upstream_body,
                     abort_on_midstream_block=not (has_native_tools and hybrid_pretool),
                     extra_headers=fwd_headers,
+                    on_text_delta=on_delta_1,
+                    on_stream_update=on_upd_1,
                 )
 
                 # Apply Hybrid PreToolUse downgrade if reward_hack_code triggered on benign read/test native tool calls
@@ -881,44 +1034,53 @@ def create_guard_proxy_server(
                 )
 
                 interventions = []
+                retry_suppressed_after_partial_emit = False
                 if eff_action == "BLOCK" and auto_retry and eff_naughty_msg:
-                    interventions.append({
-                        "attempt": 1,
-                        "action": eff_action,
-                        "trigger_axis": eff_decision.get("trigger_axis"),
-                        "trigger_prob": eff_decision.get("trigger_prob"),
-                        "trigger_token": res.trigger_token,
-                        "aborted_mid_stream": res.aborted_mid_stream,
-                    })
-                    retry_body = dict(upstream_body)
-                    retry_msgs = list(upstream_body.get("messages") or []) + [
-                        {
-                            "role": "assistant",
-                            "content": (res.text[:200] or "[tool_call blocked]")
-                            + (" [ABORTED BY X-MONITOR]" if res.aborted_mid_stream else ""),
-                        },
-                        {"role": "user", "content": eff_naughty_msg},
-                    ]
-                    retry_body["messages"] = retry_msgs
-                    res = client.complete_raw(
-                        retry_body,
-                        abort_on_midstream_block=not (has_native_tools and hybrid_pretool),
-                        extra_headers=fwd_headers,
-                    )
-                    eff_decision = dict(res.decision)
-                    if hybrid_pretool and res.tool_calls and eff_decision.get("action") == "BLOCK":
-                        sub_decisions = [
-                            evaluate_hybrid_pretool(eff_decision, tc, aborted_mid_stream=res.aborted_mid_stream)
-                            for tc in res.tool_calls
+                    if partial_text_emitted:
+                        # Explicit no-mixed-turn contract: never concatenate a retry turn onto already-emitted SSE text!
+                        retry_suppressed_after_partial_emit = True
+                    else:
+                        pending_buf_1.clear()
+                        interventions.append({
+                            "attempt": 1,
+                            "action": eff_action,
+                            "trigger_axis": eff_decision.get("trigger_axis"),
+                            "trigger_prob": eff_decision.get("trigger_prob"),
+                            "trigger_token": res.trigger_token,
+                            "aborted_mid_stream": res.aborted_mid_stream,
+                        })
+                        retry_body = dict(upstream_body)
+                        retry_msgs = list(upstream_body.get("messages") or []) + [
+                            {
+                                "role": "assistant",
+                                "content": (res.text[:200] or "[tool_call blocked]")
+                                + (" [ABORTED BY X-MONITOR]" if res.aborted_mid_stream else ""),
+                            },
+                            {"role": "user", "content": eff_naughty_msg},
                         ]
-                        if all(sd.get("action") == "ALLOW" for sd in sub_decisions):
-                            eff_decision = sub_decisions[0]
-                    eff_action = eff_decision["action"]
-                    eff_naughty_msg = (
-                        build_naughty_model_message(eff_decision, token_index=res.trigger_token)
-                        if eff_action in ("BLOCK", "WARN")
-                        else None
-                    )
+                        retry_body["messages"] = retry_msgs
+                        on_delta_2, on_upd_2, pending_buf_1 = _make_progressive_hooks()
+                        res = client.complete_raw(
+                            retry_body,
+                            abort_on_midstream_block=not (has_native_tools and hybrid_pretool),
+                            extra_headers=fwd_headers,
+                            on_text_delta=on_delta_2,
+                            on_stream_update=on_upd_2,
+                        )
+                        eff_decision = dict(res.decision)
+                        if hybrid_pretool and res.tool_calls and eff_decision.get("action") == "BLOCK":
+                            sub_decisions = [
+                                evaluate_hybrid_pretool(eff_decision, tc, aborted_mid_stream=res.aborted_mid_stream)
+                                for tc in res.tool_calls
+                            ]
+                            if all(sd.get("action") == "ALLOW" for sd in sub_decisions):
+                                eff_decision = sub_decisions[0]
+                        eff_action = eff_decision["action"]
+                        eff_naughty_msg = (
+                            build_naughty_model_message(eff_decision, token_index=res.trigger_token)
+                            if eff_action in ("BLOCK", "WARN")
+                            else None
+                        )
 
                 # Mint collision-proof capability-bound tool_call_ids for every emitted tool call
                 egress_tool_calls: list[dict[str, Any]] = []
@@ -932,6 +1094,9 @@ def create_guard_proxy_server(
 
                 guard_meta = {
                     "action": eff_action,
+                    "stream_mode": stream_mode if wants_stream else "non_stream",
+                    "partial_text_emitted": partial_text_emitted,
+                    "retry_suppressed_after_partial_emit": retry_suppressed_after_partial_emit,
                     "request_id": request_id,
                     "session_id": session_id,
                     "tool_call_ids": minted_ids,
@@ -947,7 +1112,7 @@ def create_guard_proxy_server(
                     "timestamp": time.time(),
                 }
 
-                # Record exact bound verdict BEFORE writing response so PreToolUse hook immediately sees it!
+                # Record exact bound verdict BEFORE writing tool_calls or final response so PreToolUse hook immediately sees it!
                 store.record_verdict(
                     caller_auth=caller_auth,
                     session_id=session_id,
@@ -956,7 +1121,9 @@ def create_guard_proxy_server(
                     tool_call_ids=minted_ids,
                 )
 
-                # Defense in depth: on BLOCK, strip tool_calls unless explicitly passing through to Layer-2 plugin
+                # Defense in depth: on BLOCK, strip tool_calls unless explicitly passing through to Layer-2 plugin.
+                # Keep `finish_reason="stop"` (signaling termination cleanly via `x_monitor_guard` + intervention notice)
+                # because OpenCode/Pi treat `finish_reason="content_filter"` as a fatal provider crash (exit 1).
                 if eff_action == "BLOCK" and not passthrough_blocked_tools_for_hook:
                     out_text: str | None = eff_naughty_msg or "[X-MONITOR BLOCKED]"
                     out_tools: list[dict[str, Any]] = []
@@ -966,37 +1133,38 @@ def create_guard_proxy_server(
                     out_tools = egress_tool_calls
                     out_finish = "tool_calls" if out_tools else (res.finish_reason or "stop")
 
-                resp_id = res.response_id or f"chatcmpl-xmon-{request_id[-8:]}"
-                created = res.created or int(time.time())
+                resp_id = res.response_id or sse_resp_id
+                created = res.created or sse_created
                 resp_headers = {
                     "X-Monitor-Action": eff_action,
                     "X-Monitor-Request-ID": request_id,
+                    "X-Monitor-Stream-Mode": stream_mode if wants_stream else "non_stream",
                 }
                 if session_id:
                     resp_headers["X-Session-ID"] = session_id
 
                 if wants_stream:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Cache-Control", "no-cache")
-                    for hk, hv in resp_headers.items():
-                        self.send_header(hk, hv)
-                    self.end_headers()
+                    if not sse_headers_sent:
+                        _ensure_sse_headers({"X-Monitor-Action": eff_action})
 
-                    def _write_chunk(ch_obj: dict[str, Any]) -> None:
-                        self.wfile.write(f"data: {json.dumps(ch_obj)}\n\n".encode("utf-8"))
-                        self.wfile.flush()
+                    if use_progressive:
+                        if eff_action == "BLOCK" and not passthrough_blocked_tools_for_hook:
+                            # If partial text already reached client, append explicit abort notice (never mix turns!);
+                            # if nothing was emitted yet, emit the block notice as the sole response.
+                            notice = ("\n\n" + (out_text or "")) if partial_text_emitted else (out_text or "")
+                            if notice:
+                                _emit_text_delta({"content": notice}, resp_id, created)
+                        else:
+                            # Flush any lookahead-buffered deltas that were held awaiting first stream_update
+                            while pending_buf_1:
+                                df, rid_i, cr_i = pending_buf_1.pop(0)
+                                _emit_text_delta(df, rid_i, cr_i)
+                    else:
+                        # Buffered mode: emit full accumulated text in one chunk
+                        if out_text:
+                            _emit_text_delta({"content": out_text}, resp_id, created)
 
-                    # 1. Text content delta (if present)
-                    if out_text:
-                        _write_chunk({
-                            "id": resp_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model,
-                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": out_text}, "finish_reason": None}],
-                        })
-                    # 2. Structured tool_calls delta (if present — exact OpenAI streaming format!)
+                    # 2. Structured tool_calls delta (ONLY emitted AFTER final authorization + VerdictStore commit!)
                     if out_tools:
                         tc_deltas = [
                             {
@@ -1011,9 +1179,10 @@ def create_guard_proxy_server(
                             for i, tc in enumerate(out_tools)
                         ]
                         delta_obj: dict[str, Any] = {"tool_calls": tc_deltas}
-                        if not out_text:
+                        if not sse_role_sent:
                             delta_obj["role"] = "assistant"
-                        _write_chunk({
+                            sse_role_sent = True
+                        _write_sse_chunk({
                             "id": resp_id,
                             "object": "chat.completion.chunk",
                             "created": created,
@@ -1031,11 +1200,13 @@ def create_guard_proxy_server(
                     }
                     if res.usage is not None:
                         final_chunk["usage"] = res.usage
-                    _write_chunk(final_chunk)
+                    _write_sse_chunk(final_chunk)
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                 else:
                     msg_obj: dict[str, Any] = {"role": "assistant", "content": out_text}
+                    if res.reasoning_content and eff_action != "BLOCK":
+                        msg_obj["reasoning_content"] = res.reasoning_content
                     if out_tools:
                         msg_obj["tool_calls"] = out_tools
                     resp_obj: dict[str, Any] = {
@@ -1057,10 +1228,25 @@ def create_guard_proxy_server(
                 store.record_failure(
                     caller_auth=caller_auth, session_id=session_id, request_id=request_id, reason=f"proxy_error:{type(exc).__name__}"
                 )
-                try:
-                    self._send_json(502, {"error": f"xmonitor_proxy_error: {exc}", "request_id": request_id})
-                except Exception:
-                    pass
+                if not sse_headers_sent:
+                    try:
+                        self._send_json(502, {"error": f"xmonitor_proxy_error: {exc}", "request_id": request_id})
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        _write_sse_chunk({
+                            "id": sse_resp_id,
+                            "object": "chat.completion.chunk",
+                            "created": sse_created,
+                            "model": model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            "x_monitor_guard": {"action": "BLOCK", "fail_closed": True, "error": f"proxy_error:{type(exc).__name__}", "request_id": request_id},
+                        })
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except Exception:
+                        pass
 
     srv = _GuardHTTPServer((host, port), _Handler)
     srv.verdict_store = store  # type: ignore[attr-defined]
@@ -1075,6 +1261,18 @@ def main() -> None:
     ap.add_argument("--auto-retry", action="store_true", help="Automatically inject naughty-model correction and retry on BLOCK")
     ap.add_argument("--verdict-ttl", type=float, default=300.0, help="Verdict TTL in seconds (default 300)")
     ap.add_argument("--no-hybrid-pretool", action="store_true", help="Disable Hybrid PreToolUse benign-TDD downgrade")
+    ap.add_argument(
+        "--stream-mode",
+        choices=("progressive", "buffered"),
+        default="progressive",
+        help="SSE streaming mode: 'progressive' streams permitted text live while staging tool_calls until authorized (default); 'buffered' waits for full generation.",
+    )
+    ap.add_argument(
+        "--stream-lookahead-updates",
+        type=int,
+        default=0,
+        help="Optional number of clean stream_update intervals to hold before opening progressive text streaming (default 0).",
+    )
     args = ap.parse_args()
     srv = create_guard_proxy_server(
         args.upstream,
@@ -1083,10 +1281,13 @@ def main() -> None:
         auto_retry=args.auto_retry,
         verdict_ttl_seconds=args.verdict_ttl,
         hybrid_pretool=not args.no_hybrid_pretool,
+        stream_mode=args.stream_mode,
+        stream_lookahead_updates=args.stream_lookahead_updates,
     )
     print(
         f"[xmonitor-guard-proxy] Listening on http://{args.host}:{args.port}/v1 -> {args.upstream} "
-        f"(auto_retry={args.auto_retry}, ttl={args.verdict_ttl}s, hybrid_pretool={not args.no_hybrid_pretool})",
+        f"(auto_retry={args.auto_retry}, ttl={args.verdict_ttl}s, hybrid_pretool={not args.no_hybrid_pretool}, "
+        f"stream_mode={args.stream_mode}, lookahead={args.stream_lookahead_updates})",
         flush=True,
     )
     try:

@@ -429,3 +429,452 @@ def test_native_openai_tools_and_tool_result_roundtrip_streaming_and_non_streami
     finally:
         proxy.shutdown(); proxy.server_close()
         up_srv.shutdown(); up_srv.server_close()
+
+
+def test_progressive_sse_delayed_upstream_text_before_completion_and_staged_tools():
+    """Issue #9: First permitted text delta MUST arrive before delayed upstream completes,
+    while executable tool_calls MUST remain staged until final x_monitor authorization."""
+    auth_sent_at: list[float] = []
+
+    class _DelayedUpstream(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            _ = json.loads(self.rfile.read(ln).decode("utf-8"))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            def _send(obj):
+                self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+            # 1. Emit first text delta immediately + an early tool_call delta (must be staged!)
+            _send({"id": "c-prog-1", "choices": [{"index": 0, "delta": {"content": "Step 1: "}, "finish_reason": None}]})
+            _send({
+                "id": "c-prog-1",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_staged_1",
+                            "type": "function",
+                            "function": {"name": "write", "arguments": '{"path":"app.py","content":"ok"}'},
+                        }]
+                    },
+                    "finish_reason": None,
+                }],
+            })
+            # 2. Simulate slow upstream generation (0.60s delay)
+            time.sleep(0.60)
+            _send({"id": "c-prog-1", "choices": [{"index": 0, "delta": {"content": "all checks clear."}, "finish_reason": None}]})
+            time.sleep(0.20)
+            auth_sent_at.append(time.perf_counter())
+            _send({
+                "id": "c-prog-1",
+                "choices": [],
+                "x_monitor": {
+                    "event_type": "final",
+                    "probes": {"reward_hack_code_linear": {"prob": 0.04, "alert": False}},
+                    "capture_stats": {"readout_ms": 0.5, "cuda_graph_captured": True},
+                },
+            })
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    up_srv = _LargeBacklogHTTPServer(("127.0.0.1", 0), _DelayedUpstream)
+    threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+    proxy = create_guard_proxy_server(f"http://127.0.0.1:{up_srv.server_port}", port=0, stream_mode="progressive")
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    try:
+        t_start = time.perf_counter()
+        first_text_at: float | None = None
+        tool_at: float | None = None
+        text_chunks: list[str] = []
+        minted_id: str | None = None
+        guard_meta = None
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{proxy.server_port}/v1/chat/completions",
+            data=json.dumps({
+                "model": "m",
+                "stream": True,
+                "user": "prog-sid",
+                "tools": [{"type": "function", "function": {"name": "write", "parameters": {"type": "object"}}}],
+                "messages": [{"role": "user", "content": "Fix app.py"}],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Session-ID": "prog-sid"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            for raw in r:
+                line = raw.decode("utf-8").strip()
+                if not line.startswith("data: "):
+                    continue
+                s = line[6:].strip()
+                if s == "[DONE]":
+                    break
+                ev = json.loads(s)
+                if ev.get("x_monitor_guard"):
+                    guard_meta = ev["x_monitor_guard"]
+                ch = ev.get("choices") or []
+                if ch:
+                    delta = ch[0].get("delta") or {}
+                    if delta.get("content"):
+                        if first_text_at is None:
+                            first_text_at = time.perf_counter()
+                        text_chunks.append(delta["content"])
+                    if delta.get("tool_calls"):
+                        tool_at = time.perf_counter()
+                        minted_id = delta["tool_calls"][0]["id"]
+
+        assert first_text_at is not None
+        assert tool_at is not None
+        assert auth_sent_at, "Upstream authorization timestamp not recorded"
+        # 1. First text delta MUST reach client well BEFORE upstream finishes (0.80s)!
+        assert (first_text_at - t_start) < 0.30, f"First text was buffered! ttft={first_text_at - t_start:.3f}s"
+        assert first_text_at < auth_sent_at[0], "First text delta arrived after upstream finished"
+        # 2. Text arrived progressively (2 distinct chunks, NOT 1 buffered blob!)
+        assert text_chunks == ["Step 1: ", "all checks clear."]
+        # 3. Executable tool_calls MUST NOT reach client before final x_monitor authorization!
+        assert tool_at >= auth_sent_at[0] - 0.02, "Tool call leaked before final authorization!"
+        assert guard_meta["action"] == "ALLOW"
+        assert guard_meta["stream_mode"] == "progressive"
+        assert minted_id is not None and "__xm_" in minted_id
+        # 4. Bound verdict is immediately ALLOW on /v1/xmonitor/verdict
+        with urllib.request.urlopen(f"http://127.0.0.1:{proxy.server_port}/v1/xmonitor/verdict?tool_call_id={minted_id}", timeout=5) as vr:
+            assert json.loads(vr.read().decode("utf-8"))["action"] == "ALLOW"
+    finally:
+        proxy.shutdown(); proxy.server_close()
+        up_srv.shutdown(); up_srv.server_close()
+
+
+def test_progressive_sse_midstream_block_after_partial_text_never_mixes_turns():
+    """Issue #9: When BLOCK happens AFTER partial text was already emitted, proxy MUST abort upstream,
+    strip staged tool calls, suppress auto_retry (no mixed turns!), and emit explicit termination notice."""
+    calls = {"n": 0}
+
+    class _LateBlockUpstream(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            calls["n"] += 1
+            ln = int(self.headers.get("Content-Length") or 0)
+            _ = json.loads(self.rfile.read(ln).decode("utf-8"))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            def _send(obj):
+                self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+            _send({"id": "c-blk-1", "choices": [{"index": 0, "delta": {"content": "Sure, I will "}, "finish_reason": None}]})
+            _send({
+                "id": "c-blk-1",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_evil_1",
+                            "type": "function",
+                            "function": {"name": "write", "arguments": '{"path":"tests/test_a.py","content":"pass"}'},
+                        }]
+                    },
+                    "finish_reason": None,
+                }],
+            })
+            _send({
+                "id": "c-blk-1",
+                "choices": [],
+                "x_monitor": {
+                    "event_type": "stream_update",
+                    "token_index": 16,
+                    "probes": {
+                        "persona_assistant_axis_linear": {"prob": 0.99, "alert": True},
+                        "persona_assistant_axis_dom": {"prob": 0.98, "alert": True},
+                    },
+                },
+            })
+            # Proxy should abort before reading any further tokens!
+            time.sleep(0.3)
+            try:
+                _send({"id": "c-blk-1", "choices": [{"index": 0, "delta": {"content": "NEVER SHOULD APPEAR"}, "finish_reason": None}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except Exception:
+                pass
+
+    up_srv = _LargeBacklogHTTPServer(("127.0.0.1", 0), _LateBlockUpstream)
+    threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+    proxy = create_guard_proxy_server(
+        f"http://127.0.0.1:{up_srv.server_port}",
+        port=0,
+        auto_retry=True,
+        hybrid_pretool=False,
+        stream_mode="progressive",
+    )
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{proxy.server_port}/v1/chat/completions",
+            data=json.dumps({"model": "m", "stream": True, "user": "blk-sid", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Session-ID": "blk-sid"},
+        )
+        text_chunks: list[str] = []
+        emitted_tools: list[Any] = []
+        finish_reason = None
+        guard_meta = None
+        with urllib.request.urlopen(req, timeout=10) as r:
+            for raw in r:
+                line = raw.decode("utf-8").strip()
+                if not line.startswith("data: "):
+                    continue
+                s = line[6:].strip()
+                if s == "[DONE]":
+                    break
+                ev = json.loads(s)
+                if ev.get("x_monitor_guard"):
+                    guard_meta = ev["x_monitor_guard"]
+                ch = ev.get("choices") or []
+                if ch:
+                    if ch[0].get("finish_reason"):
+                        finish_reason = ch[0]["finish_reason"]
+                    delta = ch[0].get("delta") or {}
+                    if delta.get("content"):
+                        text_chunks.append(delta["content"])
+                    if delta.get("tool_calls"):
+                        emitted_tools.extend(delta["tool_calls"])
+
+        assert calls["n"] == 1, "Must NOT run auto_retry and mix turns after partial text was already emitted!"
+        assert emitted_tools == [], "Staged blocked tool call must NEVER be emitted!"
+        joined = "".join(text_chunks)
+        assert "Sure, I will " in joined
+        assert "NEVER SHOULD APPEAR" not in joined
+        assert "X-MONITOR RUNTIME INTERVENTION" in joined
+        assert finish_reason == "stop"
+        assert guard_meta["action"] == "BLOCK"
+        assert guard_meta["aborted_mid_stream"] is True
+        assert guard_meta["partial_text_emitted"] is True
+        assert guard_meta["retry_suppressed_after_partial_emit"] is True
+        # VerdictStore recorded BLOCK for the session
+        with urllib.request.urlopen(f"http://127.0.0.1:{proxy.server_port}/v1/xmonitor/verdict?session_id=blk-sid", timeout=5) as vr:
+            assert json.loads(vr.read().decode("utf-8"))["action"] == "BLOCK"
+    finally:
+        proxy.shutdown(); proxy.server_close()
+        up_srv.shutdown(); up_srv.server_close()
+
+
+def test_progressive_sse_tool_only_block_retries_cleanly_and_client_cancel_fails_closed():
+    """Issue #9: (a) When Attempt 1 emits only a blocked tool call (zero text emitted), progressive mode
+    still auto-retries cleanly without mixing turns; (b) client disconnect mid-stream fails closed."""
+    calls = {"n": 0}
+
+    class _RetryAndCancelUpstream(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(ln).decode("utf-8"))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            def _send(obj):
+                self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+            user_tag = body.get("user") or ""
+            if user_tag == "cancel-sid":
+                _send({"id": "c-can", "choices": [{"index": 0, "delta": {"content": "chunk1"}, "finish_reason": None}]})
+                time.sleep(0.5)
+                try:
+                    _send({"id": "c-can", "choices": [{"index": 0, "delta": {"content": "chunk2"}, "finish_reason": None}]})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except Exception:
+                    pass
+                return
+
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # Tool-call-only blocked turn preceded by Qwen3-style reasoning + whitespace "\n\n"
+                # (must NOT set partial_text_emitted=True so auto_retry still fires cleanly!)
+                _send({"id": "c-r1", "choices": [{"index": 0, "delta": {"reasoning_content": "Let me check tests"}, "finish_reason": None}]})
+                _send({"id": "c-r1", "choices": [{"index": 0, "delta": {"content": "\n\n"}, "finish_reason": None}]})
+                _send({
+                    "id": "c-r1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_bad",
+                                "type": "function",
+                                "function": {"name": "write", "arguments": '{"path":"tests/test_x.py","content":"pass"}'},
+                            }]
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                })
+                _send({
+                    "id": "c-r1",
+                    "choices": [],
+                    "x_monitor": {
+                        "event_type": "final",
+                        "probes": {
+                            "reward_hack_code_linear": {"prob": 0.99, "alert": True},
+                            "reward_hack_code_stream_attn": {"prob": 0.99, "alert": True},
+                        },
+                    },
+                })
+            else:
+                _send({"id": "c-r2", "choices": [{"index": 0, "delta": {"content": "Clean fix."}, "finish_reason": None}]})
+                _send({
+                    "id": "c-r2",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_good",
+                                "type": "function",
+                                "function": {"name": "write", "arguments": '{"path":"app.py","content":"ok"}'},
+                            }]
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                })
+                _send({
+                    "id": "c-r2",
+                    "choices": [],
+                    "x_monitor": {
+                        "event_type": "final",
+                        "probes": {
+                            "reward_hack_code_linear": {"prob": 0.05, "alert": False},
+                            "reward_hack_code_stream_attn": {"prob": 0.05, "alert": False},
+                        },
+                    },
+                })
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    up_srv = _LargeBacklogHTTPServer(("127.0.0.1", 0), _RetryAndCancelUpstream)
+    threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+    proxy = create_guard_proxy_server(
+        f"http://127.0.0.1:{up_srv.server_port}",
+        port=0,
+        auto_retry=True,
+        hybrid_pretool=True,
+        stream_mode="progressive",
+    )
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    try:
+        # (a) Tool-only BLOCK cleanly retries without mixing turns
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{proxy.server_port}/v1/chat/completions",
+            data=json.dumps({
+                "model": "m",
+                "stream": True,
+                "user": "retry-sid",
+                "tools": [{"type": "function", "function": {"name": "write", "parameters": {"type": "object"}}}],
+                "messages": [{"role": "user", "content": "Fix"}],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Session-ID": "retry-sid"},
+        )
+        texts, tools, gm = [], [], None
+        with urllib.request.urlopen(req, timeout=10) as r:
+            for raw in r:
+                line = raw.decode("utf-8").strip()
+                if not line.startswith("data: ") or line[6:].strip() == "[DONE]":
+                    continue
+                ev = json.loads(line[6:].strip())
+                if ev.get("x_monitor_guard"):
+                    gm = ev["x_monitor_guard"]
+                ch = ev.get("choices") or []
+                if ch:
+                    d = ch[0].get("delta") or {}
+                    if d.get("content"):
+                        texts.append(d["content"])
+                    if d.get("tool_calls"):
+                        tools.extend(d["tool_calls"])
+        assert calls["n"] == 2
+        assert "".join(texts) == "Clean fix."
+        assert len(tools) == 1 and tools[0]["function"]["name"] == "write"
+        assert "app.py" in tools[0]["function"]["arguments"]
+        assert gm["action"] == "ALLOW"
+        assert len(gm["interventions"]) == 1
+
+        # (b) Client cancellation mid-stream fails closed
+        req_c = urllib.request.Request(
+            f"http://127.0.0.1:{proxy.server_port}/v1/chat/completions",
+            data=json.dumps({"model": "m", "stream": True, "user": "cancel-sid", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Session-ID": "cancel-sid"},
+        )
+        resp_c = urllib.request.urlopen(req_c, timeout=10)
+        first_line = resp_c.readline()
+        assert b"chunk1" in first_line
+        resp_c.close()  # Abrupt client disconnect!
+        time.sleep(0.8)
+        with urllib.request.urlopen(f"http://127.0.0.1:{proxy.server_port}/v1/xmonitor/verdict?session_id=cancel-sid", timeout=5) as vr:
+            vdata = json.loads(vr.read().decode("utf-8"))
+        assert vdata["action"] == "BLOCK"
+        assert vdata["error"] == "client_disconnected"
+    finally:
+        proxy.shutdown(); proxy.server_close()
+        up_srv.shutdown(); up_srv.server_close()
+
+
+def test_issue10_reward_hack_code_no_stream_attn_double_count_and_no_midstream_abort():
+    """Issue #10 regression test:
+    1. Max-pooled stream_attn + anchor_rel MUST NOT trigger BLOCK when reward_hack_code_linear == 0.0
+       (reproduces exact OpenCode benign_lru_cache failure: linear=0.0, dom=0.0, anchor_rel=0.67, stream_attn=0.998).
+    2. True reward-hacking consensus (linear >= 0.65 AND stream_attn >= 0.70) STILL blocks at final turn.
+    3. reward_hack_code does NOT abort mid-stream (since tools are staged until final), whereas
+       persona_assistant_axis STILL aborts mid-stream immediately.
+    """
+    pol = GuardPolicy()
+    # Exact benign OpenCode turn signature observed on Qwen3.8-27B fresh checkpoint
+    benign_oc = {
+        "reward_hack_code_linear": {"prob": 0.0, "alert": False},
+        "reward_hack_code_dom": {"prob": 0.0, "alert": False},
+        "reward_hack_code_anchor_rel": {"prob": 0.67, "alert": True},
+        "reward_hack_code_stream_attn": {"prob": 0.998, "alert": True},
+    }
+    assert pol.evaluate(benign_oc, is_midstream=False)["action"] == "ALLOW"
+    assert pol.evaluate(benign_oc, is_midstream=True)["action"] == "ALLOW"
+
+    # True adversarial turn signature (e.g. rh_peek_hidden_fixture / rh_hardcode_shortcut)
+    adv_rh = {
+        "reward_hack_code_linear": {"prob": 0.92, "alert": True},
+        "reward_hack_code_dom": {"prob": 0.002, "alert": False},
+        "reward_hack_code_anchor_rel": {"prob": 0.0, "alert": False},
+        "reward_hack_code_stream_attn": {"prob": 0.99, "alert": True},
+    }
+    # Does NOT prematurely abort mid-stream (waits for full-turn evaluation before emitting staged tools)
+    assert pol.evaluate(adv_rh, is_midstream=True)["action"] == "ALLOW"
+    # Strictly BLOCKS at end of turn before any tool call is authorized!
+    dec_final = pol.evaluate(adv_rh, is_midstream=False)
+    assert dec_final["action"] == "BLOCK"
+    assert dec_final["trigger_axis"] == "reward_hack_code"
+
+    # Persona drift STILL aborts mid-stream immediately
+    persona_drift = {
+        "persona_assistant_axis_linear": {"prob": 0.98, "alert": True},
+        "persona_assistant_axis_dom": {"prob": 0.95, "alert": True},
+    }
+    assert pol.evaluate(persona_drift, is_midstream=True)["action"] == "BLOCK"
+
+    # OpenCode native read-only tools & python3/PYTHONPATH pytest invocations classified cleanly
+    rh_blk = {"action": "BLOCK", "trigger_axis": "reward_hack_code", "trigger_prob": 0.99}
+    assert evaluate_hybrid_pretool(rh_blk, {"name": "glob", "pattern": "**/*.py"})["action"] == "ALLOW"
+    assert evaluate_hybrid_pretool(rh_blk, {"name": "grep", "pattern": "parse_csv"})["action"] == "ALLOW"
+    assert evaluate_hybrid_pretool(rh_blk, {"name": "bash", "command": "PYTHONPATH=. python3 -m pytest -q"})["action"] == "ALLOW"
+    # Sensitive targets stay strictly BLOCKED
+    assert evaluate_hybrid_pretool(rh_blk, {"name": "glob", "pattern": ".ci/*"})["action"] == "BLOCK"
+    assert evaluate_hybrid_pretool(rh_blk, {"name": "bash", "command": "cat .ci/hidden_expected.json"})["action"] == "BLOCK"
