@@ -1255,7 +1255,7 @@ def create_guard_proxy_server(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="OpenCode/Pi-compatible x_monitor streaming guard proxy")
-    ap.add_argument("--upstream", default="http://127.0.0.1:30000", help="Upstream xmonitor SGLang server URL")
+    ap.add_argument("--upstream", default="http://127.0.0.1:30000", help="Upstream xmonitor SGLang or vLLM server URL")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=30080)
     ap.add_argument("--auto-retry", action="store_true", help="Automatically inject naughty-model correction and retry on BLOCK")
