@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from xmonitor.serving.guard_proxy import (
+from xmonitor_guard.proxy import (
     GuardPolicy,
     build_naughty_model_message,
     create_guard_proxy_server,

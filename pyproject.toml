@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xmonitor-guard"
+version = "0.2.1"
+description = "Zero-dependency Progressive SSE activation guardrail proxy and fail-closed OpenCode/Pi PreToolUse plugins."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [{name = "Kedarnath Kolluri"}]
+keywords = ["llm", "ai-safety", "agents", "opencode", "guardrails", "sse", "xmonitor"]
+# Pure Python stdlib — zero third-party runtime dependencies!
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/kedarkolluri/xmonitor-guard"
+Repository = "https://github.com/kedarkolluri/xmonitor-guard"
+Issues = "https://github.com/kedarkolluri/xmonitor-guard/issues"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+xmonitor-guard = "xmonitor_guard.proxy:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["xmonitor_guard*"]
