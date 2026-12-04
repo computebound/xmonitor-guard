@@ -15,9 +15,9 @@ keywords = ["llm", "ai-safety", "agents", "opencode", "guardrails", "sse", "xmon
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/kedarkolluri/xmonitor-guard"
-Repository = "https://github.com/kedarkolluri/xmonitor-guard"
-Issues = "https://github.com/kedarkolluri/xmonitor-guard/issues"
+Homepage = "https://github.com/computebound/xmonitor-guard"
+Repository = "https://github.com/computebound/xmonitor-guard"
+Issues = "https://github.com/computebound/xmonitor-guard/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]

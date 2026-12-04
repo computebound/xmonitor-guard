@@ -1,13 +1,13 @@
 # xmonitor-guard
 
-Streaming OpenAI-compatible HTTP proxy and `PreToolUse` plugins (OpenCode and Pi) for acting on live `x_monitor` telemetry from [xmonitor-sglang](https://github.com/kedarkolluri/xmonitor-sglang), [xmonitor-vllm](https://github.com/kedarkolluri/xmonitor-vllm), or [xmonitor-llamacpp](https://github.com/kedarkolluri/xmonitor-llamacpp).
+Streaming OpenAI-compatible HTTP proxy and `PreToolUse` plugins (OpenCode and Pi) for acting on live `x_monitor` telemetry from [xmonitor-sglang](https://github.com/computebound/xmonitor-sglang), [xmonitor-vllm](https://github.com/computebound/xmonitor-vllm), or [xmonitor-llamacpp](https://github.com/computebound/xmonitor-llamacpp).
 
 Pure Python standard library (no third-party runtime dependencies).
 
 ## Install
 
 ```bash
-pip install git+https://github.com/kedarkolluri/xmonitor-guard.git
+pip install git+https://github.com/computebound/xmonitor-guard.git
 ```
 
 ## Usage
