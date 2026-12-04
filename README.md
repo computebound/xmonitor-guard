@@ -25,7 +25,7 @@ Then point your client at `http://127.0.0.1:30080/v1`:
 - OpenCode: copy `integrations/opencode-xmonitor-plugin.ts` to `.opencode/plugins/xmonitor-guard.ts` and see `integrations/opencode.json.example`.
 - Pi: run `pi -e ./integrations/pi-xmonitor-extension.ts`.
 
-## What it handles
+## Design
 
 - Progressive SSE: streams prose text immediately while staging `tool_calls` (and leading `<think>`/whitespace) until the final verdict arrives. On `Qwen3.8-27B` (`c=16`), this cut proxy TTFT from `34.76s` (buffered) to `0.86s`.
 - Mid-stream abort without mixed turns: closes the upstream connection on a mid-stream block and never splices a retry onto already-emitted text.
